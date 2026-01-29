@@ -107,9 +107,17 @@ class MeshCore:
         auto_reconnect: bool = False,
         max_reconnect_attempts: int = 3,
         cx_dly: float = 0.1,
+        is_esp32: bool = True,
     ) -> "MeshCore":
-        """Create and connect a MeshCore instance using serial connection"""
-        connection = SerialConnection(port, baudrate, cx_dly=cx_dly)
+        """Create and connect a MeshCore instance using serial connection
+
+        Args:
+            port: Serial port to connect to
+            baudrate: Baud rate (default 115200)
+            is_esp32: If True, sets RTS/DTR=False to prevent ESP32 reset on connection.
+                      Set to False for nRF52 devices which break when RTS/DTR is modified.
+        """
+        connection = SerialConnection(port, baudrate, cx_dly=cx_dly, is_esp32=is_esp32)
 
         mc = cls(
             connection,
@@ -170,8 +178,16 @@ class MeshCore:
         # ESP32/CH340 devices need time to stabilize after serial port opens
         # (RTS pulse during open can cause brief reset)
         await asyncio.sleep(0.5)
-        await self.commands.send_device_query()  # Required by ESP32/CH340 devices
-        return await self.commands.send_appstart()
+        device_info = await self.commands.send_device_query()  # Required by ESP32/CH340 devices
+        # Try appstart but don't fail if unsupported (e.g., ESP32 Companion USB)
+        try:
+            appstart_result = await self.commands.send_appstart()
+            if appstart_result and appstart_result.type == EventType.SELF_INFO:
+                return appstart_result
+        except Exception as e:
+            logger.debug(f"appstart failed (may not be supported): {e}")
+        # Return device_info if appstart not supported
+        return device_info
 
     async def disconnect(self):
         """Disconnect from the device and clean up resources."""

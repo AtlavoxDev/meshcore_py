@@ -11,7 +11,7 @@ logger = logging.getLogger("meshcore")
 
 
 class SerialConnection:
-    def __init__(self, port, baudrate, cx_dly=0.2):
+    def __init__(self, port, baudrate, cx_dly=0.2, is_esp32=True):
         self.port = port
         self.baudrate = baudrate
         self.frame_started = False
@@ -23,6 +23,7 @@ class SerialConnection:
         self._disconnect_callback = None
         self.cx_dly = cx_dly
         self._connected_event = asyncio.Event()
+        self.is_esp32 = is_esp32  # Controls RTS/DTR behavior
 
     class MCSerialClientProtocol(asyncio.Protocol):
         def __init__(self, cx):
@@ -32,7 +33,11 @@ class SerialConnection:
             self.cx.transport = transport
             logger.debug('port opened')
             if isinstance(transport, serial_asyncio.SerialTransport) and transport.serial:
-                transport.serial.rts = False  # You can manipulate Serial object via transport
+                # Only set RTS/DTR for ESP32 devices to prevent reset on connection
+                # nRF52 devices break when RTS/DTR is modified
+                if self.cx.is_esp32:
+                    transport.serial.rts = False  # Prevent ESP32 reset
+                    transport.serial.dtr = False  # DTR also triggers ESP32 auto-reset on CH340
             self.cx._connected_event.set()
 
         def data_received(self, data):
@@ -76,6 +81,18 @@ class SerialConnection:
         headerlen = len(self.header)
         framelen = len(self.inframe)
         if not self.frame_started:  # wait start of frame
+            # Scan for 0x3E frame marker, discarding any non-frame data (e.g., debug output)
+            if headerlen == 0:
+                if isinstance(data, bytearray):
+                    marker_pos = data.find(b'\x3e')
+                else:
+                    marker_pos = bytes(data).find(b'\x3e')
+                if marker_pos == -1:
+                    # No frame marker found, discard data (likely debug output)
+                    return
+                elif marker_pos > 0:
+                    # Discard everything before the marker
+                    data = data[marker_pos:]
             if len(data) >= 3 - headerlen:
                 self.header = self.header + data[: 3 - headerlen]
                 self.frame_started = True
