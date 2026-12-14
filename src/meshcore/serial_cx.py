@@ -9,6 +9,11 @@ import serial_asyncio_fast as serial_asyncio
 # Get logger
 logger = logging.getLogger("meshcore")
 
+# Largest companion frame a node sends (MeshCore's BaseSerialInterface
+# MAX_FRAME_SIZE is 176; Wadamesh's own client allows 300). A '>' followed by
+# a length outside 1..MAX_FRAME_SIZE is log text, not a frame.
+MAX_FRAME_SIZE = 300
+
 
 class SerialConnection:
     def __init__(self, port, baudrate, cx_dly=0.2, is_esp32=True):
@@ -17,9 +22,8 @@ class SerialConnection:
         self.frame_started = False
         self.frame_size = 0
         self.transport = None
-        self.header = b""
+        self.rx_buf = b""
         self.reader = None
-        self.inframe = b""
         self._disconnect_callback = None
         self.cx_dly = cx_dly
         self._connected_event = asyncio.Event()
@@ -78,40 +82,40 @@ class SerialConnection:
         self.reader = reader
 
     def handle_rx(self, data: bytearray):
-        headerlen = len(self.header)
-        framelen = len(self.inframe)
-        if not self.frame_started:  # wait start of frame
-            # Scan for 0x3E frame marker, discarding any non-frame data (e.g., debug output)
-            if headerlen == 0:
-                if isinstance(data, bytearray):
-                    marker_pos = data.find(b'\x3e')
-                else:
-                    marker_pos = bytes(data).find(b'\x3e')
+        """Split the serial byte stream into '>' len16 frames.
+
+        Firmware log text shares the port. Bytes outside frames are dropped,
+        and a '>' inside log text (e.g. Wadamesh's "SPIFFS -> SD migration")
+        whose length field is outside 1..MAX_FRAME_SIZE is skipped, so the
+        parser resyncs on the next '>' instead of swallowing every real frame
+        that follows as part of a bogus multi-kilobyte "frame".
+        """
+        self.rx_buf += bytes(data)
+        while True:
+            if not self.frame_started:
+                marker_pos = self.rx_buf.find(b"\x3e")
                 if marker_pos == -1:
-                    # No frame marker found, discard data (likely debug output)
+                    self.rx_buf = b""
                     return
-                elif marker_pos > 0:
-                    # Discard everything before the marker
-                    data = data[marker_pos:]
-            if len(data) >= 3 - headerlen:
-                self.header = self.header + data[: 3 - headerlen]
+                self.rx_buf = self.rx_buf[marker_pos:]
+                if len(self.rx_buf) < 3:
+                    return
+                size = int.from_bytes(self.rx_buf[1:3], byteorder="little")
+                if size == 0 or size > MAX_FRAME_SIZE:
+                    logger.debug(f"Skipping '>' with frame length {size} (log text)")
+                    self.rx_buf = self.rx_buf[1:]
+                    continue
+                self.frame_size = size
                 self.frame_started = True
-                self.frame_size = int.from_bytes(self.header[1:], byteorder="little")
-                self.handle_rx(data[3 - headerlen :])
-            else:
-                self.header = self.header + data
-        else:
-            if framelen + len(data) < self.frame_size:
-                self.inframe = self.inframe + data
-            else:
-                self.inframe = self.inframe + data[: self.frame_size - framelen]
-                if self.reader is not None:
-                    asyncio.create_task(self.reader.handle_rx(self.inframe))
-                self.frame_started = False
-                self.header = b""
-                self.inframe = b""
-                if framelen + len(data) > self.frame_size:
-                    self.handle_rx(data[self.frame_size - framelen :])
+                self.rx_buf = self.rx_buf[3:]
+
+            if len(self.rx_buf) < self.frame_size:
+                return
+            frame = bytearray(self.rx_buf[: self.frame_size])
+            self.rx_buf = self.rx_buf[self.frame_size :]
+            self.frame_started = False
+            if self.reader is not None:
+                asyncio.create_task(self.reader.handle_rx(frame))
 
     async def send(self, data):
         if not self.transport:
